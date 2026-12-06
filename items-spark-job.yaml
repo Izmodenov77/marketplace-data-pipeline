@@ -2,7 +2,7 @@
 apiVersion: sparkoperator.k8s.io/v1beta2
 kind: SparkApplication
 metadata:
-  name: spark-job-aleksej-izmodenov-lhl8773-items
+  name: spark-job-aleksej-izmodenov-lhl8773-items #сенсор ищет по этому названию в k8s
 spec:
   type: Python
   pythonVersion: "3"
