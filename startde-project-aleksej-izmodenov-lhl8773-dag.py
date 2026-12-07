@@ -119,6 +119,7 @@ with DAG(
         sql = item_brands_view,
     )
 
+
     job_submit >> job_send >> items_datamart >> [create_unreliable_sellers_report_view, create_brands_report_view]
 
 
