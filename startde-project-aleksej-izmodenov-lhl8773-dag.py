@@ -1,9 +1,24 @@
 from datetime import datetime, timedelta
-
+import boto3
 from airflow import DAG
+from airflow.operators.python import PythonOperator, ShortCircuitOperator
+from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKubernetesOperator
 from airflow.providers.cncf.kubernetes.sensors.spark_kubernetes import SparkKubernetesSensor
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
+from airflow.providers.postgres.hooks.postgres import PostgresHook
+
+init_table = """
+create table if not exists "aleksej-izmodenov-lhl8773".etl_processed_files(
+    file_key TEXT PRIMARY KEY,
+    etag TEXT,
+    last_modified TIMESTAMP,
+    processed_at TIMESTAMP DEFAULT NOW(),
+    dag_run_id TEXT
+);
+"""
+
+
 
 seller_items = """
 DROP EXTERNAL TABLE IF EXISTS "aleksej-izmodenov-lhl8773".seller_items;
@@ -63,6 +78,69 @@ from "aleksej-izmodenov-lhl8773".seller_items
 GROUP BY brand, group_type, country;
 """
 
+def detected_new_file(**context) -> bool:
+    bucket = "startde-raw"
+    prefix = "raw_items/"
+
+    # Подключаемся к S3 напрямую по параметрам со скриншота
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url="https://hb.bizmrg.com",
+        region_name="ru-msk",
+        aws_access_key_id="r7LX3wSCP5ZK1yXupKEVVG",
+        aws_secret_access_key="3UnRR8kC8Tvq7vNXibyjW5XxS38dUwvojkKzZWP5p6Uw",
+    )
+    response = s3_client.list_objects_v2(Bucket=bucket, Prefix=prefix)
+
+    # Отбираем только реальные файлы (исключаем саму папку raw_items/ с нулевым размером)
+    s3_files = [
+        obj for obj in response.get("Contents", [])
+        if not obj["Key"].endswith("/")
+    ]
+    if not s3_files:
+        return False
+
+    #  Читаем из Greenplum список уже обработанных файлов
+    gp_hook = PostgresHook(postgres_conn_id="greenplume_karpov")
+    rows = gp_hook.get_records(
+        'SELECT file_key, etag, last_modified FROM "aleksej-izmodenov-lhl8773".etl_processed_files;'
+    )
+    # Превращаем строки из БД в удобный словарь: {file_key: (etag, last_modified_str)}
+    processed_map = {
+        row[0]: (row[1], row[2].isoformat() if hasattr(row[2], "isoformat") else str(row[2]))
+        for row in rows
+    }
+
+    # Сравниваем каждый файл из S3 с базой
+    new_files_meta = []
+    for obj in s3_files:
+        key = obj["Key"]
+        etag = (obj.get("ETag") or "").strip('"')
+        last_mod = obj["LastModified"].replace(tzinfo=None).isoformat()
+
+        prev = processed_map.get(key)
+        # Файл подходит, если его ещё нет в БД ИЛИ изменился ETag / время модификации
+        if prev is None or prev[0] != etag or prev[1] != last_mod:
+            new_files_meta.append({
+                "file_key": key,
+                "etag": etag,
+                "last_modified": last_mod,
+            })
+
+    # Если новых или обновлённых файлов нет — останавливаем дальнейшие задачи DAG
+    if not new_files_meta:
+        return False
+
+    #  Формируем список путей для Spark и кладём всё в XCom
+    s3a_paths = [f"s3a://{bucket}/{item['file_key']}" for item in new_files_meta]
+    ti = context["ti"]
+    ti.xcom_push(key="new_files_meta", value=new_files_meta)
+    ti.xcom_push(key="input_paths_str", value=",".join(s3a_paths))
+
+    return True
+
+
+
 default_args = {
     'owner': 'aleksej-izmodenov-lhl8773',
     'retries':3,
@@ -119,9 +197,26 @@ with DAG(
         sql = item_brands_view,
     )
 
+    init =SQLExecuteQueryOperator(
+        task_id='init_table',
+        conn_id='greenplume_karpov',
+        sql = init_table,
+    )
+
+    detect_new = ShortCircuitOperator(
+        task_id="detect_new_files",
+        python_callable=detected_new_file,
+    )
 
 
-    job_submit >> job_send >> items_datamart >> [create_unreliable_sellers_report_view, create_brands_report_view]
+
+
+    (init
+    >> detect_new
+    >> job_submit
+    >> job_send
+    >> items_datamart
+    >> [create_unreliable_sellers_report_view, create_brands_report_view])
 
 
 
