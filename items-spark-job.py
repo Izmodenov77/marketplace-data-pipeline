@@ -1,13 +1,12 @@
+import argparse
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.types import IntegerType
 from pyspark.sql.window import Window
 
-import argparse
-
-INPUT_PATH = "s3a://startde-raw/raw_items"
 OUTPUT_PATH = "s3a://startde-project/aleksej-izmodenov-lhl8773/seller_items"
 APP_NAME = "spark-job-aleksej-izmodenov-lhl8773-items"
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -17,7 +16,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-path",
-        required=True,
+        default=OUTPUT_PATH,
     )
     return parser.parse_args()
 
@@ -34,69 +33,76 @@ def build_spark_session(app_name: str) -> SparkSession:
         .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
         .getOrCreate()
     )
-
     return spark
 
+
 def load_data(spark: SparkSession, input_paths: list[str]) -> DataFrame:
-    return (
-        spark.read
-        .option("header", "true")
-        .option("inferSchema", "true")
-        .parquet(input_paths)
-    )
+    return spark.read.parquet(input_paths)
 
 
 def transform_data(df: DataFrame) -> DataFrame:
-    #колнонка подсчета количесвта товаров на которые оформлен возврат
-    df = (df.withColumn
-          ('returned_items_count',
-           F.round(F.col('ordered_items_count') *
-           (F.lit(100) - F.col('avg_percent_to_sold') )
-           / F.lit(100), 0).cast(IntegerType()))
-          )
-
-
-    #колнка подсчета потенциального дохода от остатков товаров и товаров в заказе
-    df = df.withColumn('potential_revenue',
-                       (F.col('availability_items_count') + F.col('ordered_items_count')) *
-                       F.col('item_price').cast('long')
-
-                       )
-
-    #доход от выполненных заказов с учетом возвратов
+    # Колонка подсчета количества товаров на которые оформлен возврат
     df = df.withColumn(
-        'total_revenue',
+        "returned_items_count",
         F.round(
-            F.col('goods_sold_count') * F.col('item_price') * (F.col('avg_percent_to_sold') / 100),
-            0
-        ).cast('long')
+            F.col("ordered_items_count")
+            * (F.lit(100) - F.col("avg_percent_to_sold"))
+            / F.lit(100),
+            0,
+        ).cast(IntegerType()),
     )
-    #среднее количество продаж(в день) с момента запуска
-    df = df.withColumn('avg_daily_sales',
-                       F.when(F.col('days_on_sell') > 0,
-                              F.col('goods_sold_count') / F.col('days_on_sell'))
-                       .otherwise(F.lit(0.0)).cast('double')
-                       )
 
-    #количество дней которое потребуется для продажи всех доступных остатков товара
+    # Колонка подсчета потенциального дохода от остатков товаров и товаров в заказе
+    df = df.withColumn(
+        "potential_revenue",
+        (F.col("availability_items_count") + F.col("ordered_items_count"))
+        * F.col("item_price").cast("long"),
+    )
 
-    df = df.withColumn('days_to_sold',
-                       F.when(F.col('avg_daily_sales') > 0, F.col('availability_items_count')
-                              / F.col('avg_daily_sales')).otherwise(F.lit(0.0)).cast('double')
-                       )
+    # Доход от выполненных заказов с учетом возвратов
+    df = df.withColumn(
+        "total_revenue",
+        F.round(
+            F.col("goods_sold_count")
+            * F.col("item_price")
+            * (F.col("avg_percent_to_sold") / 100),
+            0,
+        ).cast("long"),
+    )
 
-    #Расчет percent_rank относительно рейтинга товара
+    # Среднее количество продаж (в день) с момента запуска
+    df = df.withColumn(
+        "avg_daily_sales",
+        F.when(
+            F.col("days_on_sell") > 0,
+            F.col("goods_sold_count") / F.col("days_on_sell"),
+        )
+        .otherwise(F.lit(0.0))
+        .cast("double"),
+    )
+
+    # Количество дней которое потребуется для продажи всех доступных остатков товара
+    df = df.withColumn(
+        "days_to_sold",
+        F.when(
+            F.col("avg_daily_sales") > 0,
+            F.col("availability_items_count") / F.col("avg_daily_sales"),
+        )
+        .otherwise(F.lit(0.0))
+        .cast("double"),
+    )
+
+    # Расчет percent_rank относительно рейтинга товара
     window_spec = Window.orderBy(F.col("item_rate"))
-
     df = df.withColumn(
         "item_rate_percent",
-        F.percent_rank().over(window_spec).cast('double')
+        F.percent_rank().over(window_spec).cast("double"),
     )
 
     # Имя исходного файла для партиционирования при dynamic overwrite
     df = df.withColumn(
         "source_file",
-        F.element_at(F.split(F.input_file_name(), "/"), -1)
+        F.element_at(F.split(F.input_file_name(), "/"), -1),
     )
 
     return df
@@ -104,10 +110,13 @@ def transform_data(df: DataFrame) -> DataFrame:
 
 def main():
     args = parse_args()
+    input_paths = [p.strip() for p in args.input_paths.split(",") if p.strip()]
+    if not input_paths:
+        raise ValueError("No input paths provided via --input-paths")
+
     spark = build_spark_session(APP_NAME)
     try:
-        df_source = load_data(spark, INPUT_PATH)
-
+        df_source = load_data(spark, input_paths)
         df_res = transform_data(df_source)
         (
             df_res.write
@@ -115,16 +124,9 @@ def main():
             .partitionBy("source_file")
             .parquet(args.output_path)
         )
-
-        df_res.write.mode("overwrite").parquet(OUTPUT_PATH)
     finally:
         spark.stop()
 
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
