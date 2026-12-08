@@ -2,7 +2,6 @@ from datetime import datetime, timedelta
 import boto3
 from airflow import DAG
 from airflow.operators.python import PythonOperator, ShortCircuitOperator
-from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKubernetesOperator
 from airflow.providers.cncf.kubernetes.sensors.spark_kubernetes import SparkKubernetesSensor
 from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
@@ -141,6 +140,40 @@ def detected_new_file(**context) -> bool:
 
 
 
+def mark_files_processed(**context) -> None:
+    ti = context["ti"]
+    run_id = context["run_id"]
+    files_meta = ti.xcom_pull(task_ids="detect_new_files", key="new_files_meta") or []
+
+    if not files_meta:
+        return
+
+    gp_hook = PostgresHook(postgres_conn_id="greenplume_karpov")
+    upsert_sql = """
+        INSERT INTO "aleksej-izmodenov-lhl8773".etl_processed_files (
+            file_key, etag, last_modified, dag_run_id
+        )
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (file_key) DO UPDATE SET
+            etag = EXCLUDED.etag,
+            last_modified = EXCLUDED.last_modified,
+            processed_at = NOW(),
+            dag_run_id = EXCLUDED.dag_run_id;
+    """
+
+    for item in files_meta:
+        gp_hook.run(
+            upsert_sql,
+            parameters=(
+                item["file_key"],
+                item["etag"],
+                item["last_modified"],
+                run_id,
+            ),
+        )
+
+
+
 default_args = {
     'owner': 'aleksej-izmodenov-lhl8773',
     'retries':3,
@@ -208,15 +241,20 @@ with DAG(
         python_callable=detected_new_file,
     )
 
+    mark_processed = PythonOperator(
+        task_id="mark_files_processed",
+        python_callable=mark_files_processed,
+    )
 
-
-
-    (init
-    >> detect_new
-    >> job_submit
-    >> job_send
-    >> items_datamart
-    >> [create_unreliable_sellers_report_view, create_brands_report_view])
+    (
+            init
+            >> detect_new
+            >> job_submit
+            >> job_send
+            >> items_datamart
+            >> [create_unreliable_sellers_report_view, create_brands_report_view]
+            >> mark_processed
+    )
 
 
 
