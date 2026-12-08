@@ -10,6 +10,11 @@ spec:
   image: itayb/spark:3.1.1-hadoop-3.2.0-aws
   imagePullPolicy: Always
   mainApplicationFile: "local:///de-project/dags/aleksej-izmodenov-lhl8773/items-spark-job.py"
+  arguments:
+    - "--input-paths"
+    - "{{ ti.xcom_pull(task_ids='detect_new_files', key='input_paths_str') }}"
+    - "--output-path"
+    - "s3a://startde-project/aleksej-izmodenov-lhl8773/seller_items"
   sparkVersion: "3.1.1"
   timeToLiveSeconds: 40
   restartPolicy:

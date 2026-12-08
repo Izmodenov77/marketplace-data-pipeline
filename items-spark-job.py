@@ -3,10 +3,24 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import IntegerType
 from pyspark.sql.window import Window
 
+import argparse
 
 INPUT_PATH = "s3a://startde-raw/raw_items"
 OUTPUT_PATH = "s3a://startde-project/aleksej-izmodenov-lhl8773/seller_items"
 APP_NAME = "spark-job-aleksej-izmodenov-lhl8773-items"
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--input-paths",
+        required=True,
+    )
+    parser.add_argument(
+        "--output-path",
+        required=True,
+    )
+    return parser.parse_args()
+
 
 def build_spark_session(app_name: str) -> SparkSession:
     spark = (
@@ -17,13 +31,19 @@ def build_spark_session(app_name: str) -> SparkSession:
         .config("spark.hadoop.fs.s3a.secret.key", "3UnRR8kC8Tvq7vNXibyjW5XxS38dUwvojkKzZWP5p6Uw")
         .config("spark.hadoop.fs.s3a.path.style.access", "true")
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
+        .config("spark.sql.sources.partitionOverwriteMode", "dynamic")
         .getOrCreate()
     )
 
     return spark
 
-def load_data(spark: SparkSession, path: str) -> DataFrame:
-    return spark.read.parquet(path)
+def load_data(spark: SparkSession, input_paths: list[str]) -> DataFrame:
+    return (
+        spark.read
+        .option("header", "true")
+        .option("inferSchema", "true")
+        .parquet(input_paths)
+    )
 
 
 def transform_data(df: DataFrame) -> DataFrame:
@@ -73,15 +93,28 @@ def transform_data(df: DataFrame) -> DataFrame:
         F.percent_rank().over(window_spec).cast('double')
     )
 
+    # Имя исходного файла для партиционирования при dynamic overwrite
+    df = df.withColumn(
+        "source_file",
+        F.element_at(F.split(F.input_file_name(), "/"), -1)
+    )
+
     return df
 
 
 def main():
+    args = parse_args()
     spark = build_spark_session(APP_NAME)
     try:
         df_source = load_data(spark, INPUT_PATH)
 
         df_res = transform_data(df_source)
+        (
+            df_res.write
+            .mode("overwrite")
+            .partitionBy("source_file")
+            .parquet(args.output_path)
+        )
 
         df_res.write.mode("overwrite").parquet(OUTPUT_PATH)
     finally:
